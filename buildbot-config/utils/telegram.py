@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from twisted.internet import defer, threads
+from twisted.internet import defer, reactor, task, threads
 from twisted.python import log
 
 from buildbot.process.results import SUCCESS, WARNINGS, FAILURE, EXCEPTION, CANCELLED
@@ -47,10 +47,14 @@ def read_settings(path):
 
 
 def send_message(config_file, text):
+    return _attempt(config_file, text)[0]
+
+
+def _attempt(config_file, text):
     try:
         settings = read_settings(config_file)
         if settings is None:
-            return False
+            return False, None
         payload = {
             'chat_id': settings['chat_id'],
             'text': text[:4000],
@@ -69,7 +73,7 @@ def send_message(config_file, text):
             'header': 'Content-Type: application/json',
             'data-binary': json.dumps(payload, ensure_ascii=False),
         }
-        curl_config = 'silent\nfail\n' + ''.join(
+        curl_config = 'silent\nwrite-out = "\\n%{http_code} %{size_upload}"\n' + ''.join(
             key + ' = ' + json.dumps(value, ensure_ascii=False) + '\n'
             for key, value in options.items()
         )
@@ -77,12 +81,23 @@ def send_message(config_file, text):
             ['curl', '--disable', '--config', '-'], input=curl_config,
             text=True, capture_output=True, timeout=35, check=False,
         )
+        body, _, stats = result.stdout.rpartition('\n')
         if result.returncode:
-            return False
-        response = json.loads(result.stdout)
-        return isinstance(response, dict) and response.get('ok') is True
+            retry = result.returncode in (5, 6, 7, 28, 35, 52, 55, 56, 97) and stats == '000 0'
+            return False, 0 if retry else None
+        status = int(stats.split(' ')[0])
+        if 500 <= status < 600:
+            return False, 0
+        response = json.loads(body)
+        if not isinstance(response, dict):
+            return False, None
+        if status == 429:
+            params = response.get('parameters')
+            delay = params.get('retry_after', 0) if isinstance(params, dict) else 0
+            return False, delay if type(delay) is int and 0 <= delay <= 900 else None
+        return status == 200 and response.get('ok') is True, None
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return False
+        return False, None
 
 
 def build_message(build):
@@ -135,9 +150,20 @@ class TelegramStatusPush(ReporterBase):
             for build in report['builds']:
                 message = build_message(build)
                 if message is not None:
-                    delivered = yield threads.deferToThread(send_message, self.config_file, message)
-                    if not delivered:
-                        log.msg('Telegram notification failed; check configuration and connectivity')
+                    yield self._deliver(message)
+
+    @defer.inlineCallbacks
+    def _deliver(self, message):
+        for attempt, delay in enumerate((15, 60, 180, None), 1):
+            sent, wait = yield threads.deferToThread(_attempt, self.config_file, message)
+            if sent:
+                return
+            if wait is None or delay is None:
+                log.msg(f'Telegram notification failed after {attempt} attempt(s)')
+                return
+            delay = max(delay, wait)
+            log.msg(f'Telegram delivery attempt {attempt} failed, retrying in {delay}s')
+            yield task.deferLater(reactor, delay, lambda: None)
 
 
 if __name__ == '__main__':
